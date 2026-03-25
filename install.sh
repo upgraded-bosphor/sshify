@@ -150,6 +150,10 @@ pick_peer() {
   PEER_IP=$(echo "$pick" | awk '{print $1}')
   PEER_HOSTNAME=$(echo "$pick" | awk '{print $2}')
 
+  if [[ ! "$PEER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    die "Invalid IP address: $PEER_IP"
+  fi
+
   success "Selected: ${PEER_HOSTNAME} (${PEER_IP})"
 
   # Ask for SSH username
@@ -159,6 +163,10 @@ pick_peer() {
   local remote_user
   read remote_user
   REMOTE_USER="${remote_user:-$default_user}"
+
+  if [[ ! "$REMOTE_USER" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    die "Invalid username: contains unsafe characters"
+  fi
 
   # Ask for an alias
   printf "${CYAN}?${RESET} Short alias for this machine [${PEER_HOSTNAME}]: "
@@ -305,7 +313,6 @@ ${MARKER_BEGIN} ${MACHINE_NAME}
 Host ${MACHINE_NAME}
   HostName ${PEER_IP}
   User ${REMOTE_USER}
-  ForwardAgent yes
   AddKeysToAgent yes
   StrictHostKeyChecking accept-new
   ServerAliveInterval 60
@@ -360,6 +367,7 @@ alias=${MACHINE_ALIAS}
 default=${set_default}
 EOF
 
+  chmod 600 "$CONFIG_FILE"
   success "Config written to ${CONFIG_FILE}"
 }
 
@@ -502,4 +510,7 @@ main() {
   show_success
 }
 
-main "$@"
+# Only run main if executed directly (not sourced)
+if [[ "${ZSH_EVAL_CONTEXT:-}" != *:file:* ]] && [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi

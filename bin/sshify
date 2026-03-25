@@ -28,6 +28,13 @@ warn()    { printf "${YELLOW}!${RESET} %s\n" "$1" ; }
 err()     { printf "${RED}✗${RESET} %s\n" "$1" >&2 ; }
 die()     { err "$1" ; exit 1 ; }
 
+validate_session_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    die "Invalid session name: '$name' (only letters, numbers, hyphens, underscores allowed)"
+  fi
+}
+
 # ─── Config parser ────────────────────────────────────────────────────────────
 
 # Reads a key for a given machine section from the INI-style config.
@@ -159,22 +166,24 @@ pick_session() {
     local newsname
     read newsname
     [[ -z "$newsname" ]] && newsname="main"
-    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s ${newsname}"
+    validate_session_name "$newsname"
+    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s '${newsname}'"
   else
     local target="${pick%% *}"
-    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux attach -t ${target}"
+    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux attach -t '${target}'"
   fi
 }
 
 # Connect directly to a named session on a machine.
 direct_connect() {
   local machine="$1" session="$2"
+  validate_session_name "$session"
   local host user
   host=$(config_get "$machine" "host") || die "Unknown machine: $machine"
   user=$(config_get "$machine" "user") || die "No user configured for machine: $machine"
 
   msg "Connecting to ${BOLD}${session}${RESET} on ${BOLD}${machine}${RESET}..."
-  ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s ${session}"
+  ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s '${session}'"
 }
 
 # ─── Subcommands ──────────────────────────────────────────────────────────────
@@ -341,4 +350,7 @@ main() {
   esac
 }
 
-main "$@"
+# Only run main if executed directly (not sourced)
+if [[ "${ZSH_EVAL_CONTEXT:-}" != *:file:* ]] && [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi

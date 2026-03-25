@@ -99,8 +99,8 @@ Configuration lives at `~/.config/sshify/config`:
 
 ```ini
 [macstudio]
-host=100.80.21.79
-user=barathanaslan
+host=100.x.y.z
+user=youruser
 alias=studio
 default=true
 ```

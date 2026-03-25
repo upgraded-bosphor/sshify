@@ -185,4 +185,7 @@ main() {
   printf "\n"
 }
 
-main "$@"
+# Only run main if executed directly (not sourced)
+if [[ "${ZSH_EVAL_CONTEXT:-}" != *:file:* ]] && [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi
