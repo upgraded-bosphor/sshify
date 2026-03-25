@@ -1,0 +1,344 @@
+#!/usr/bin/env zsh
+# sshify — Seamless remote development via Tailscale + SSH + tmux
+# https://github.com/upgraded-bosphor/sshify
+
+set -euo pipefail
+
+# ─── Colors ───────────────────────────────────────────────────────────────────
+
+readonly RED='\033[0;31m'
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[0;33m'
+readonly CYAN='\033[0;36m'
+readonly BOLD='\033[1m'
+readonly DIM='\033[2m'
+readonly RESET='\033[0m'
+
+# ─── Paths ────────────────────────────────────────────────────────────────────
+
+readonly CONFIG_DIR="${HOME}/.config/sshify"
+readonly CONFIG_FILE="${CONFIG_DIR}/config"
+readonly VERSION="1.0.0"
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+msg()     { printf "${CYAN}▸${RESET} %s\n" "$1" ; }
+success() { printf "${GREEN}✓${RESET} %s\n" "$1" ; }
+warn()    { printf "${YELLOW}!${RESET} %s\n" "$1" ; }
+err()     { printf "${RED}✗${RESET} %s\n" "$1" >&2 ; }
+die()     { err "$1" ; exit 1 ; }
+
+# ─── Config parser ────────────────────────────────────────────────────────────
+
+# Reads a key for a given machine section from the INI-style config.
+# Usage: config_get <machine> <key>
+config_get() {
+  local machine="$1" key="$2"
+  [[ -f "$CONFIG_FILE" ]] || die "Config file not found: $CONFIG_FILE\nRun install.sh first."
+  local in_section=false
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # Strip leading/trailing whitespace
+    line="${line## }" ; line="${line%% }"
+    # Skip blank lines and comments
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    # Section header
+    if [[ "$line" == \[*\] ]]; then
+      local section="${line#\[}" ; section="${section%\]}"
+      if [[ "$section" == "$machine" ]]; then
+        in_section=true
+      else
+        $in_section && break  # already passed our section, done
+        in_section=false
+      fi
+      continue
+    fi
+    # Key=value inside matching section
+    if $in_section && [[ "$line" == ${key}=* ]]; then
+      echo "${line#*=}"
+      return 0
+    fi
+  done < "$CONFIG_FILE"
+  return 1
+}
+
+# Lists all machine names (section headers) from config.
+config_machines() {
+  [[ -f "$CONFIG_FILE" ]] || die "Config file not found: $CONFIG_FILE\nRun install.sh first."
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line## }" ; line="${line%% }"
+    if [[ "$line" == \[*\] ]]; then
+      local section="${line#\[}" ; section="${section%\]}"
+      echo "$section"
+    fi
+  done < "$CONFIG_FILE"
+}
+
+# Returns the default machine name.
+config_default_machine() {
+  local machines=("${(@f)$(config_machines)}")
+  for m in "${machines[@]}"; do
+    local is_default
+    is_default=$(config_get "$m" "default" 2>/dev/null) || true
+    if [[ "$is_default" == "true" ]]; then
+      echo "$m"
+      return 0
+    fi
+  done
+  # If no default set, use the first machine
+  if (( ${#machines[@]} > 0 )); then
+    echo "${machines[1]}"
+    return 0
+  fi
+  die "No machines configured. Run install.sh first."
+}
+
+# ─── Core functions ──────────────────────────────────────────────────────────
+
+# Fetch tmux sessions from a remote machine.
+# Returns lines like: "sessionname  ● attached" or "sessionname  ○ detached"
+fetch_sessions() {
+  local machine="$1"
+  local host user
+  host=$(config_get "$machine" "host") || die "Unknown machine: $machine"
+  user=$(config_get "$machine" "user") || die "No user configured for machine: $machine"
+
+  local sessions_raw
+  sessions_raw=$(ssh -o ConnectTimeout=5 "${user}@${host}" '/opt/homebrew/bin/tmux ls 2>/dev/null' 2>/dev/null) || true
+
+  if [[ -z "$sessions_raw" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    local sname="${line%%:*}"
+    if echo "$line" | grep -q "(attached)"; then
+      echo "$sname  ● attached"
+    else
+      echo "$sname  ○ detached"
+    fi
+  done <<< "$sessions_raw"
+}
+
+# Interactive fzf picker for tmux sessions on a machine.
+pick_session() {
+  local machine="$1"
+  local alias_name
+  alias_name=$(config_get "$machine" "alias" 2>/dev/null) || alias_name="$machine"
+
+  # Check fzf is available
+  command -v fzf >/dev/null 2>&1 || die "fzf is required but not found. Install with: brew install fzf"
+
+  local host user
+  host=$(config_get "$machine" "host") || die "Unknown machine: $machine"
+  user=$(config_get "$machine" "user") || die "No user configured for machine: $machine"
+
+  msg "Fetching sessions from ${BOLD}${alias_name}${RESET}..."
+
+  local menu=""
+  local sessions
+  sessions=$(fetch_sessions "$machine")
+
+  if [[ -n "$sessions" ]]; then
+    menu="${sessions}"$'\n'
+  fi
+  menu+="+ New session"
+
+  # Show interactive picker
+  local pick
+  pick=$(echo "$menu" | fzf --height=~15 --reverse --no-info \
+    --header="${alias_name} — tmux sessions" \
+    --header-first \
+    --prompt="› " \
+    --pointer="▶" \
+    --color="header:cyan,pointer:cyan,prompt:cyan,hl+:yellow") || true
+
+  [[ -z "$pick" ]] && return 0
+
+  if [[ "$pick" == "+ New session" ]]; then
+    printf "${CYAN}Session name${RESET} (default: main): "
+    local newsname
+    read newsname
+    [[ -z "$newsname" ]] && newsname="main"
+    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s ${newsname}"
+  else
+    local target="${pick%% *}"
+    ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux attach -t ${target}"
+  fi
+}
+
+# Connect directly to a named session on a machine.
+direct_connect() {
+  local machine="$1" session="$2"
+  local host user
+  host=$(config_get "$machine" "host") || die "Unknown machine: $machine"
+  user=$(config_get "$machine" "user") || die "No user configured for machine: $machine"
+
+  msg "Connecting to ${BOLD}${session}${RESET} on ${BOLD}${machine}${RESET}..."
+  ssh -t "${user}@${host}" "/opt/homebrew/bin/tmux new-session -A -s ${session}"
+}
+
+# ─── Subcommands ──────────────────────────────────────────────────────────────
+
+cmd_ls() {
+  local machines=("${(@f)$(config_machines)}")
+
+  for m in "${machines[@]}"; do
+    local alias_name
+    alias_name=$(config_get "$m" "alias" 2>/dev/null) || alias_name="$m"
+    printf "\n${CYAN}${BOLD}%s${RESET}${DIM} (%s)${RESET}\n" "$alias_name" "$m"
+
+    local sessions
+    sessions=$(fetch_sessions "$m")
+
+    if [[ -z "$sessions" ]]; then
+      printf "  ${DIM}No active sessions${RESET}\n"
+    else
+      while IFS= read -r line; do
+        printf "  %s\n" "$line"
+      done <<< "$sessions"
+    fi
+  done
+  echo
+}
+
+cmd_status() {
+  local machines=("${(@f)$(config_machines)}")
+
+  printf "\n${CYAN}${BOLD}sshify status${RESET}\n"
+  printf "${DIM}─────────────────────────────────${RESET}\n"
+
+  for m in "${machines[@]}"; do
+    local host user alias_name is_default
+    host=$(config_get "$m" "host") || continue
+    user=$(config_get "$m" "user") || continue
+    alias_name=$(config_get "$m" "alias" 2>/dev/null) || alias_name="$m"
+    is_default=$(config_get "$m" "default" 2>/dev/null) || is_default="false"
+
+    # Check connectivity
+    local status_icon status_text session_count
+    if ssh -o ConnectTimeout=3 -o BatchMode=yes "${user}@${host}" "true" 2>/dev/null; then
+      status_icon="${GREEN}●${RESET}"
+      status_text="online"
+
+      # Count sessions
+      local sessions_raw
+      sessions_raw=$(ssh -o ConnectTimeout=3 "${user}@${host}" '/opt/homebrew/bin/tmux ls 2>/dev/null' 2>/dev/null) || true
+      if [[ -n "$sessions_raw" ]]; then
+        session_count=$(echo "$sessions_raw" | wc -l | tr -d ' ')
+      else
+        session_count=0
+      fi
+    else
+      status_icon="${RED}●${RESET}"
+      status_text="offline"
+      session_count="-"
+    fi
+
+    local default_badge=""
+    [[ "$is_default" == "true" ]] && default_badge=" ${YELLOW}(default)${RESET}"
+
+    printf "  %b %-12s %-16s sessions: %s%b\n" \
+      "$status_icon" "$alias_name" "$host" "$session_count" "$default_badge"
+  done
+
+  printf "${DIM}─────────────────────────────────${RESET}\n\n"
+}
+
+cmd_add() {
+  msg "Interactive machine setup is coming in a future release."
+  msg "For now, edit the config file directly:"
+  echo
+  printf "  ${DIM}%s${RESET}\n" "$CONFIG_FILE"
+  echo
+  printf "  ${DIM}[machine-name]${RESET}\n"
+  printf "  ${DIM}host=<tailscale-ip>${RESET}\n"
+  printf "  ${DIM}user=<username>${RESET}\n"
+  printf "  ${DIM}alias=<short-name>${RESET}\n"
+  printf "  ${DIM}default=false${RESET}\n"
+  echo
+  msg "Then re-run ${BOLD}install.sh${RESET} to set up SSH keys and remote config."
+}
+
+cmd_help() {
+  cat <<HELP
+
+${CYAN}${BOLD}sshify${RESET} v${VERSION} — Seamless remote development via Tailscale + SSH + tmux
+
+${BOLD}USAGE${RESET}
+  sshify                       Interactive session picker (default machine)
+  sshify <machine>             Interactive picker for a specific machine
+  sshify <machine>:<session>   Connect directly to a session
+
+${BOLD}COMMANDS${RESET}
+  sshify ls                    List all sessions on all machines
+  sshify status                Show machine status (online/offline)
+  sshify add                   Add a new machine (interactive)
+  sshify help                  Show this help message
+  sshify version               Show version
+
+${BOLD}EXAMPLES${RESET}
+  sshify                       Pick a session on the default machine
+  sshify macstudio             Pick a session on macstudio
+  sshify macstudio:claude1     Jump straight into the claude1 session
+  sshify ls                    See what's running everywhere
+
+${BOLD}CONFIG${RESET}
+  ${DIM}${CONFIG_FILE}${RESET}
+
+${BOLD}TMUX CHEAT SHEET${RESET}
+  ${DIM}Ctrl-b d${RESET}      Detach (session keeps running)
+  ${DIM}Ctrl-b c${RESET}      New window
+  ${DIM}Ctrl-b n/p${RESET}    Next/previous window
+  ${DIM}Ctrl-b [${RESET}      Scroll mode (q to exit)
+  ${DIM}Ctrl-b %${RESET}      Split vertical
+  ${DIM}Ctrl-b "${RESET}      Split horizontal
+
+HELP
+}
+
+cmd_version() {
+  echo "sshify v${VERSION}"
+}
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+main() {
+  local arg="${1:-}"
+
+  case "$arg" in
+    "")
+      # No args — picker on default machine
+      local default_machine
+      default_machine=$(config_default_machine)
+      pick_session "$default_machine"
+      ;;
+    ls)
+      cmd_ls
+      ;;
+    status)
+      cmd_status
+      ;;
+    add)
+      cmd_add
+      ;;
+    help|--help|-h)
+      cmd_help
+      ;;
+    version|--version|-v)
+      cmd_version
+      ;;
+    *)
+      # Check for machine:session syntax
+      if [[ "$arg" == *:* ]]; then
+        local machine="${arg%%:*}"
+        local session="${arg#*:}"
+        direct_connect "$machine" "$session"
+      else
+        # Treat as machine name — open picker
+        pick_session "$arg"
+      fi
+      ;;
+  esac
+}
+
+main "$@"
